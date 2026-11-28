@@ -4,6 +4,7 @@ import android.app.Activity;
 import android.content.ClipData;
 import android.content.ContentResolver;
 import android.content.ContentValues;
+import android.content.SharedPreferences;
 import android.content.Intent;
 import android.net.Uri;
 import android.os.Bundle;
@@ -20,7 +21,13 @@ import android.webkit.WebViewClient;
 import androidx.core.content.FileProvider;
 import androidx.webkit.WebViewAssetLoader;
 
+import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.FileInputStream;
+import java.io.InputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.util.Arrays;
 import java.io.FileOutputStream;
 import java.io.OutputStream;
 
@@ -31,6 +38,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        checkApkChange();
         webView = new WebView(this);
         setContentView(webView);
 
@@ -47,7 +55,17 @@ public class MainActivity extends Activity {
         webView.setWebViewClient(new WebViewClient() {
             @Override
             public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
-                return loader.shouldInterceptRequest(request.getUrl());
+                Uri u = request.getUrl();
+                if ("appassets.androidplatform.net".equals(u.getHost()) && "/assets/index.html".equals(u.getPath())) {
+                    File f = new File(getFilesDir(), "index.html");
+                    if (f.exists() && f.length() > 20000) {
+                        try {
+                            return new WebResourceResponse("text/html", "utf-8", new FileInputStream(f));
+                        } catch (Exception ignored) {
+                        }
+                    }
+                }
+                return loader.shouldInterceptRequest(u);
             }
 
             @Override
@@ -66,6 +84,74 @@ public class MainActivity extends Activity {
 
         webView.addJavascriptInterface(new Bridge(), "Android");
         webView.loadUrl("https://appassets.androidplatform.net/assets/index.html");
+
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                updateIndex();
+            }
+        }).start();
+    }
+
+    // If a new APK was installed, drop the downloaded copy so the newer built-in page is used.
+    private void checkApkChange() {
+        try {
+            long vc = getPackageManager().getPackageInfo(getPackageName(), 0).getLongVersionCode();
+            SharedPreferences sp = getSharedPreferences("upd", MODE_PRIVATE);
+            if (sp.getLong("vc", -1) != vc) {
+                new File(getFilesDir(), "index.html").delete();
+                sp.edit().putLong("vc", vc).remove("hash").apply();
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    // Downloads the latest app page from GitHub Pages. It is used the next time the app opens.
+    private void updateIndex() {
+        try {
+            URL url = new URL("https://shrifalnco-tech.github.io/shrifal-crm/index.html?t=" + System.currentTimeMillis());
+            HttpURLConnection c = (HttpURLConnection) url.openConnection();
+            c.setConnectTimeout(8000);
+            c.setReadTimeout(15000);
+            if (c.getResponseCode() != 200) {
+                return;
+            }
+            InputStream in = c.getInputStream();
+            ByteArrayOutputStream bo = new ByteArrayOutputStream();
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = in.read(buf)) > 0) {
+                bo.write(buf, 0, n);
+            }
+            in.close();
+            byte[] bytes = bo.toByteArray();
+            String text = new String(bytes, "UTF-8");
+            if (bytes.length < 20000 || !text.contains("Shrifal & Co. CRM") || !text.contains("</html>")) {
+                return;
+            }
+            File tmp = new File(getFilesDir(), "index.tmp");
+            FileOutputStream fo = new FileOutputStream(tmp);
+            fo.write(bytes);
+            fo.close();
+            File dest = new File(getFilesDir(), "index.html");
+            dest.delete();
+            if (!tmp.renameTo(dest)) {
+                return;
+            }
+            SharedPreferences sp = getSharedPreferences("upd", MODE_PRIVATE);
+            String h = String.valueOf(Arrays.hashCode(bytes));
+            String old = sp.getString("hash", null);
+            sp.edit().putString("hash", h).apply();
+            if (old != null && !old.equals(h)) {
+                runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        webView.evaluateJavascript("if(window.toast)toast('App update ready. Close and open the app again.')", null);
+                    }
+                });
+            }
+        } catch (Exception ignored) {
+        }
     }
 
     @Override
@@ -128,6 +214,17 @@ public class MainActivity extends Activity {
                 return "ok";
             } catch (Exception e) {
                 return "Could not open WhatsApp: " + e.getMessage();
+            }
+        }
+
+        @JavascriptInterface
+        public String resetUpdate() {
+            try {
+                new File(getFilesDir(), "index.html").delete();
+                getSharedPreferences("upd", MODE_PRIVATE).edit().remove("hash").apply();
+                return "ok";
+            } catch (Exception e) {
+                return "error";
             }
         }
 
